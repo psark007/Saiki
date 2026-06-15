@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import logging
+import html
 import os
-from collections import Counter
+from collections import Counter, defaultdict
 
 import regex as re
 from typing import Any, Callable
@@ -12,18 +12,6 @@ from typing import Any, Callable
 from .ankiconnect import anki_request
 from .anki_tsv import parse_anki_tsv
 from .config import Config
-from .spanish import (
-    clean_anki_field_text,
-    extract_detailed_counts,
-    lint_anki_cards,
-    load_bad_lemmas,
-    load_lemma_corrections,
-    safe_spanish_lemma_info,
-    spanish_content_filter,
-    spanish_function_word_filter,
-    write_debug_tsv,
-    write_suspicious_tokens,
-)
 from .text import extract_first_visible_line, extract_visible_text, normalize_word_key
 
 ACCENT_MAP = str.maketrans("áéíóúüñÁÉÍÓÚÜÑ", "aeiouunAEIOUUN")
@@ -38,17 +26,65 @@ JAPANESE_GRAMMAR_EXCLUDE = {
     "て", "た", "ます", "れる", "てる", "ぬ", "ん", "しまう", "いる", "ない", "なる", "ある", "だ", "です",
 }
 JAPANESE_ALLOWED_POS = {"NOUN", "PROPN", "VERB", "ADJ"}
+SPANISH_ALLOWED_POS = {"NOUN", "VERB", "ADJ", "ADV"}
+FIELD_SECTION_CHOICES = {"all", "first"}
 
-
-def setup_logging(logfile: str) -> None:
-    """Configure file logging for word extraction scripts."""
-    os.makedirs(os.path.dirname(os.path.abspath(logfile)), exist_ok=True)
-    logging.basicConfig(filename=logfile, level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-
+SOUND_RE = re.compile(r"\[sound:[^\]]*\]")
+MEDIA_RE = re.compile(r"\[\s*(?:sound|image|media):[^\]]*\]", re.IGNORECASE)
+BR_RE = re.compile(r"<\s*br\s*/?\s*>", re.IGNORECASE)
+DOUBLE_BR_RE = re.compile(
+    r"<\s*br\s*/?\s*>\s*<\s*br\s*/?\s*>", re.IGNORECASE
+)
+HTML_TAG_RE = re.compile(r"<[^>]+>")
+URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+EMAIL_RE = re.compile(r"\S+@\S+\.\S+")
+MULTI_WS_RE = re.compile(r"[ \t]+")
 
 def build_query_from_decks(decks: list[str]) -> str:
     """Build an Anki search query that matches any configured deck."""
     return " OR ".join(f'deck:"{d}"' for d in decks)
+
+
+def _clean_single_field_part(text: str) -> str:
+    """Clean one segment of an Anki field before NLP."""
+    text = BR_RE.sub(" ", text)
+    text = HTML_TAG_RE.sub("", text)
+    text = html.unescape(text)
+    text = URL_RE.sub("", text)
+    text = EMAIL_RE.sub("", text)
+    return text.strip()
+
+
+def clean_anki_field_text(text: str | None, field_section: str = "all") -> str:
+    """Clean Anki field text before NLP.
+
+    Removes media markers, strips HTML/URLs/emails, normalizes spaces, and can
+    optionally keep only the first blank-line-separated field section.
+    """
+    if not text:
+        return ""
+    if field_section not in FIELD_SECTION_CHOICES:
+        raise ValueError(
+            f"field_section must be one of {sorted(FIELD_SECTION_CHOICES)}, "
+            f"got {field_section!r}"
+        )
+
+    text = SOUND_RE.sub("", text)
+    text = MEDIA_RE.sub("", text)
+
+    parts = DOUBLE_BR_RE.split(text)
+    if field_section == "first":
+        parts = parts[:1]
+
+    cleaned_parts: list[str] = []
+    for part in parts:
+        cleaned = _clean_single_field_part(part)
+        if not cleaned:
+            continue
+        cleaned_parts.append(cleaned)
+
+    result = " ".join(cleaned_parts)
+    return MULTI_WS_RE.sub(" ", result).strip()
 
 
 def japanese_filter(token) -> bool:
@@ -74,7 +110,13 @@ def japanese_filter(token) -> bool:
 
 def spanish_filter(token) -> bool:
     """Return whether a spaCy token is useful Spanish vocabulary."""
-    return bool(getattr(token, "is_alpha", False)) and not bool(getattr(token, "is_stop", False))
+    if not bool(getattr(token, "is_alpha", False)):
+        return False
+    if bool(getattr(token, "is_stop", False)):
+        return False
+    if bool(getattr(token, "like_url", False)) or bool(getattr(token, "like_email", False)):
+        return False
+    return getattr(token, "pos_", None) in SPANISH_ALLOWED_POS
 
 
 def spanish_format(token) -> str:
@@ -219,37 +261,115 @@ def extract_words(
     return {"query": search_query, "notes": len(notes), "unique": len(counter), "written": written, "out": out_path}
 
 
+def extract_detailed_counts(
+    texts: list[dict[str, Any]],
+    nlp,
+    token_filter: Callable,
+    output_format: Callable,
+    max_examples: int = 3,
+    clean: bool = True,
+    field_section: str = "all",
+) -> dict[str, dict[str, Any]]:
+    """Build detailed per-entry statistics from parsed TSV records."""
+    stats: dict[str, dict[str, Any]] = {}
+
+    for record in texts:
+        raw = record.get("text", "")
+        line_number = record.get("line_number", 0)
+        if not raw:
+            continue
+        text = clean_anki_field_text(raw, field_section=field_section) if clean else raw.strip()
+        if not text:
+            continue
+
+        for token in nlp(text):
+            if not token_filter(token):
+                continue
+            key = str(output_format(token)).strip()
+            if not key:
+                continue
+
+            if key not in stats:
+                stats[key] = {
+                    "count": 0,
+                    "pos_counts": defaultdict(int),
+                    "surface_forms": set(),
+                    "original_lemmas": set(),
+                    "example_sentences": [],
+                    "source_lines": [],
+                }
+
+            item = stats[key]
+            item["count"] += 1
+            item["pos_counts"][getattr(token, "pos_", "") or ""] += 1
+            item["surface_forms"].add((getattr(token, "text", "") or "").lower())
+            original_lemma = (getattr(token, "lemma_", "") or "").strip().lower()
+            if original_lemma:
+                item["original_lemmas"].add(original_lemma)
+            if len(item["example_sentences"]) < max_examples and text not in item["example_sentences"]:
+                item["example_sentences"].append(text)
+            if line_number:
+                item["source_lines"].append(str(line_number))
+
+    for item in stats.values():
+        item["pos_counts"] = dict(item["pos_counts"])
+        item["surface_forms"] = sorted(item["surface_forms"])
+        item["original_lemmas"] = sorted(item["original_lemmas"])
+        item["source_lines"] = list(dict.fromkeys(item["source_lines"]))
+
+    return stats
+
+
+def write_debug_tsv(
+    stats: dict[str, dict[str, Any]],
+    path: str,
+    min_freq: int = 0,
+) -> None:
+    """Write a debug TSV for detailed extraction statistics."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(
+            "entry\tcount\tpos_counts\ttop_surface_forms"
+            "\texample_sentences\tsource_lines\toriginal_lemmas\n"
+        )
+        sorted_entries = sorted(stats.items(), key=lambda x: (-x[1]["count"], x[0]))
+        for entry, item in sorted_entries:
+            if min_freq > 0 and item["count"] < min_freq:
+                continue
+            pos_counts = ", ".join(
+                f"{pos}:{count}"
+                for pos, count in sorted(
+                    item["pos_counts"].items(), key=lambda x: -x[1]
+                )
+                if pos
+            )
+            surfaces = ", ".join(item["surface_forms"])
+            examples = "; ".join(item["example_sentences"])
+            lines = ", ".join(item["source_lines"])
+            original_lemmas = ", ".join(item.get("original_lemmas", []))
+            fh.write(
+                f"{entry}\t{item['count']}\t{pos_counts}\t{surfaces}"
+                f"\t{examples}\t{lines}\t{original_lemmas}\n"
+            )
+
+
 def _write_content_words(
     stats: dict[str, dict[str, Any]],
     path: str,
     min_freq: int,
-    bad_lemmas: set[str] | None = None,
 ) -> int:
-    """Write a sorted ``lemma count`` file from detailed stats."""
-    bad = bad_lemmas or set()
+    """Write a sorted ``entry count`` file from detailed stats."""
     items = [
-        (lemma, data["count"])
-        for lemma, data in stats.items()
-        if data["count"] >= min_freq and lemma not in bad
+        (entry, data["count"])
+        for entry, data in stats.items()
+        if data["count"] >= min_freq
     ]
     items.sort(key=lambda x: (-x[1], x[0]))
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         for word, freq in items:
             f.write(f"{word} {freq}\n")
-    return len(items)
-
-
-def _write_function_words(
-    stats: dict[str, dict[str, Any]],
-    path: str,
-) -> int:
-    """Write a function-word frequency file from detailed stats."""
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    items = sorted(stats.items(), key=lambda x: (-x[1]["count"], x[0]))
-    with open(path, "w", encoding="utf-8") as f:
-        for word, data in items:
-            f.write(f"{word} {data['count']}\n")
     return len(items)
 
 
@@ -261,84 +381,64 @@ def extract_words_from_file(
     min_freq: int = 2,
     outdir: str | None = None,
     out: str | None = None,
-    include_proper_nouns: bool = False,
-    function_words: bool = False,
     debug: str | None = None,
-    lemma_corrections: str | None = None,
-    bad_lemma_file: str | None = None,
     spacy_model: str | None = None,
-    include_tags: bool = False,
     debug_min_freq: int = 0,
     no_clean: bool = False,
+    field_section: str = "all",
 ) -> dict[str, Any]:
-    """Extract frequent Spanish vocabulary from an Anki TSV export file.
+    """Extract frequent vocabulary from an Anki TSV export file.
 
     Parameters
     ----------
     config:
         Saiki configuration.
     lang:
-        Language code (e.g. ``"es"``).
+        Language code (e.g. ``"es"`` or ``"jp"``).
     input_path:
         Path to the Anki TSV export file.
     field_index:
-        1-based column index of the Spanish text (default 2).
+        1-based column index of the text field (default 2).
     min_freq:
         Minimum frequency to include in output.
     outdir:
         Output directory (defaults to config word output root).
     out:
         Output filename or path for content words.
-    include_proper_nouns:
-        Include ``PROPN`` tokens.
-    function_words:
-        Also extract a separate function-word list.
     debug:
         Path for the debug TSV.
-    lemma_corrections:
-        Path to a ``bad\\tgood`` TSV of lemma corrections.
-    bad_lemma_file:
-        Path to a list of lemmas to skip.
     spacy_model:
         SpaCy model name override.
+    field_section:
+        Which blank-line-separated field section to mine when cleaning:
+        ``"all"`` or ``"first"``.
 
     Returns
     -------
-    A dict with keys ``records``, ``stats``, ``written``, ``out``,
-    ``debug``, ``proper_nouns``, ``function_words``, ``suspicious``.
+    A dict with keys ``records``, ``stats``, ``written``, ``out``, and
+    optional debug/supporting output paths.
     """
     language_bucket = config.language_name(lang)
+    profile = LANGUAGE_PROFILES[language_bucket]
     out_dir = os.path.expanduser(outdir) if outdir else os.path.join(config.word_output_root, language_bucket)
     out_path = os.path.expanduser(out) if out else os.path.join(out_dir, f"words_{lang}_content.txt")
     model_name = spacy_model or str(config.language(lang).get("word_model"))
     nlp = load_spacy_model(model_name)
 
-    corrections = None
-    if lemma_corrections:
-        corrections = load_lemma_corrections(lemma_corrections)
-    bad_lemmas = None
-    if bad_lemma_file:
-        bad_lemmas = load_bad_lemmas(bad_lemma_file)
-
     records = parse_anki_tsv(
         input_path,
         field_index=field_index,
-        include_tags=include_tags,
     )
     if not records:
         return {"records": 0, "stats": {}, "written": 0, "out": out_path}
 
-    # Build token filter
-    def _content_filter(token) -> bool:
-        return spanish_content_filter(token, include_proper_nouns=include_proper_nouns)
-
     stats = extract_detailed_counts(
-        records, nlp, _content_filter,
-        lambda t: safe_spanish_lemma_info(t, extra_corrections=corrections),
+        records, nlp, profile["token_filter"], profile["output_format"],
         clean=not no_clean,
+        field_section=field_section,
     )
 
-    written = _write_content_words(stats, out_path, min_freq, bad_lemmas=bad_lemmas)
+    written = _write_content_words(stats, out_path, min_freq)
 
     result: dict[str, Any] = {
         "records": len(records),
@@ -350,79 +450,10 @@ def extract_words_from_file(
     # Debug output
     if debug:
         debug_path = os.path.expanduser(debug)
-        write_debug_tsv(stats, debug_path, bad_lemmas=bad_lemmas, min_freq=debug_min_freq)
+        write_debug_tsv(stats, debug_path, min_freq=debug_min_freq)
         result["debug"] = debug_path
 
-    # Proper nouns
-    if include_proper_nouns:
-        proper_path = os.path.join(out_dir, f"words_{lang}_proper_nouns.txt")
-        proper_items = [
-            (lemma, data["count"])
-            for lemma, data in stats.items()
-            if data["pos_counts"].get("PROPN", 0) > 0
-        ]
-        proper_items.sort(key=lambda x: (-x[1], x[0]))
-        os.makedirs(os.path.dirname(os.path.abspath(proper_path)), exist_ok=True)
-        with open(proper_path, "w", encoding="utf-8") as f:
-            for w, c in proper_items:
-                f.write(f"{w} {c}\n")
-        result["proper_nouns"] = proper_path
-
-    # Function words (separate extraction pass)
-    if function_words:
-        fw_path = os.path.join(out_dir, f"words_{lang}_function_words.txt")
-        fw_stats = extract_detailed_counts(
-            records, nlp, spanish_function_word_filter,
-            lambda t: safe_spanish_lemma_info(t, extra_corrections=corrections),
-        )
-        fw_written = _write_function_words(fw_stats, fw_path)
-        result["function_words"] = fw_path
-        result["function_words_written"] = fw_written
-
-    # Suspicious tokens
-    susp_path = os.path.join(out_dir, f"words_{lang}_suspicious_tokens.txt")
-    write_suspicious_tokens(stats, susp_path, bad_lemmas=bad_lemmas)
-    result["suspicious"] = susp_path
-
     return result
-
-
-def lint_anki_cards_main(
-    input_path: str,
-    field_index: int = 2,
-    output_path: str = "suspicious_cards_es.tsv",
-    verbose: bool = False,
-) -> dict[str, Any]:
-    """Read an Anki TSV export and produce a suspicious-card report.
-
-    When *verbose* is True every record is written to the report, not
-    only those with issues.
-
-    Returns ``{"records": …, "issues": …, "path": output_path}``.
-    """
-    records = parse_anki_tsv(input_path, field_index=field_index)
-    issues = lint_anki_cards(records, verbose=verbose)
-
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as fh:
-        fh.write(
-            "source_line\toriginal_text\tcleaned_text\treason\tsuggested_fix\n"
-        )
-        for issue in issues:
-            fh.write(
-                f"{issue['source_line']}\t"
-                f"{_tsv_escape(issue['original_text'])}\t"
-                f"{_tsv_escape(issue['cleaned_text'])}\t"
-                f"{_tsv_escape(issue['reason'])}\t"
-                f"{_tsv_escape(issue['suggested_fix'])}\n"
-            )
-
-    return {"records": len(records), "issues": len(issues), "path": output_path}
-
-
-def _tsv_escape(value: str) -> str:
-    """Escape a value for TSV output (backslash-escape tabs and newlines)."""
-    return value.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
 
 
 def normalize_word_for_comparison(word: str) -> str:

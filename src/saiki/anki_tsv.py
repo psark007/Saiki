@@ -67,7 +67,7 @@ def parse_anki_tsv(
     ``text``, ``tags`` (if *include_tags* is True), ``line_number``,
     and ``raw_line``.
 
-    Header lines (``#``-prefixed) are skipped.  The actual separator
+    Leading header lines (``#``-prefixed) are skipped.  The actual separator
     is detected from ``#separator:`` and defaults to tab.
     """
     if field_index < 1:
@@ -95,13 +95,15 @@ def parse_anki_tsv(
     with open(path, "r", encoding="utf-8") as fh:
         reader = csv.reader(fh, delimiter=separator)
         line_number = 0
+        in_headers = True
         for row in reader:
             line_number += 1
             # skip header rows and completely empty rows
             if not row:
                 continue
-            if row and row[0].startswith("#"):
+            if in_headers and row[0].startswith("#"):
                 continue
+            in_headers = False
 
             if col_idx >= len(row):
                 raise ValueError(

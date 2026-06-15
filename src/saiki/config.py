@@ -13,7 +13,7 @@ from typing import Any
 
 try:
     import yaml
-except Exception:  # pragma: no cover - handled when config files are loaded
+except ImportError:  # pragma: no cover - handled when config files are loaded
     yaml = None
 
 

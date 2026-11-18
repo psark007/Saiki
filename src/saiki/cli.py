@@ -17,6 +17,8 @@ from .importer import (
 )
 from .words import compare_word_files, compare_word_lists, extract_words, extract_words_from_file
 from .youtube import run_youtube
+from .video import (export_cards, extract_subtitles, import_cards, list_tracks,
+                    prepare_review, review_cards)
 
 
 def add_config_arg(parser: argparse.ArgumentParser) -> None:
@@ -134,6 +136,36 @@ def build_parser(config: Config | None = None) -> argparse.ArgumentParser:
     youtube.add_argument("--known-words", help="Word list to filter vocab_guess against.")
     youtube.add_argument("--only-new", action="store_true", help="Only export sentences with unknown vocab.")
 
+    video = sub.add_parser("video", help="Review local subtitles and make original-audio cards.")
+    actions = video.add_subparsers(dest="video_action", required=True)
+    tracks = actions.add_parser("tracks", help="List video, audio, and embedded subtitle tracks.")
+    tracks.add_argument("source")
+    subtitles = actions.add_parser("subtitles", help="Extract an embedded text subtitle track.")
+    subtitles.add_argument("source")
+    subtitles.add_argument("--subtitle-stream", type=int, required=True, help="Zero-based subtitle track index.")
+    subtitles.add_argument("--out", required=True, help="Output .srt, .ass, or .vtt file.")
+    prepare = actions.add_parser("prepare", help="Create a review TSV; no cards selected initially.")
+    prepare.add_argument("source")
+    subtitle_source = prepare.add_mutually_exclusive_group(required=True)
+    subtitle_source.add_argument("--subs", help="Sidecar SRT, ASS, or VTT subtitles.")
+    subtitle_source.add_argument("--subtitle-stream", type=int, help="Zero-based embedded subtitle track index.")
+    prepare.add_argument("--out", required=True)
+    prepare.add_argument("--offset", type=float, default=0, help="Subtitle offset in seconds; positive means later.")
+    prepare.add_argument("--padding", type=float, default=0.15, help="Seconds added before and after each cue.")
+    review = actions.add_parser("review", help="Choose cards interactively; saves after each choice.")
+    review.add_argument("review_file")
+    review.add_argument("--audio-stream", type=int, default=0, help="Zero-based audio track index for playback.")
+    for action in ("export", "import"):
+        command = actions.add_parser(action, help=f"{action.title()} only cards marked keep.")
+        if action == "import":
+            command.add_argument("lang", choices=choices)
+            command.add_argument("--dry-run", action="store_true")
+            command.add_argument("--tags", help="Comma-separated source tags. video is always included.")
+        command.add_argument("review_file")
+        command.add_argument("--out", required=True, help="Output directory for extracted media.")
+        command.add_argument("--screenshots", action="store_true")
+        command.add_argument("--audio-stream", type=int, default=0, help="Zero-based audio track index.")
+
     importer = sub.add_parser("import", help="Generate TTS and import sentence cards.")
     importer.add_argument("lang", choices=choices)
     importer.add_argument("sentence_file", nargs="?")
@@ -177,6 +209,44 @@ def main(argv: list[str] | None = None) -> int:
         if not args.lang:
             print("Error: words requires a language, e.g. 'saiki words es' or 'saiki words --lang es'", file=sys.stderr)
             return 2
+
+    if args.command == "video":
+        try:
+            if args.video_action == "tracks":
+                for track in list_tracks(args.source):
+                    flags = ", ".join(flag for flag in ("default", "forced") if track[flag])
+                    print(f"{track['type']} {track['index']} (file stream {track['stream_index']}): "
+                          f"{track['codec']} | {track['language']} | {track['title']}"
+                          + (f" | {flags}" if flags else ""))
+            elif args.video_action == "subtitles":
+                extract_subtitles(args.source, args.subtitle_stream, args.out)
+                print(f"Extracted subtitles to {args.out}")
+            elif args.video_action == "prepare":
+                count = prepare_review(args.source, args.subs, args.out, args.offset, args.padding,
+                                       subtitle_stream=args.subtitle_stream)
+                print(f"Prepared {count} candidates in {args.out}")
+            elif args.video_action == "review":
+                if not sys.stdin.isatty():
+                    raise ValueError("Interactive review requires a terminal; you can also edit TSV statuses directly.")
+                review_cards(args.review_file, audio_stream=args.audio_stream)
+            elif args.video_action == "export":
+                count = export_cards(args.review_file, args.out, args.screenshots, args.audio_stream)
+                print(f"Exported {count} cards to {args.out}")
+            else:
+                result = import_cards(config, args.lang, args.review_file, args.out,
+                                      args.screenshots, args.audio_stream, args.dry_run,
+                                      tags_value=args.tags)
+                print(f"Selected {result.processed}; added {result.added}; failed {result.failed}")
+                for error in result.errors:
+                    print(error, file=sys.stderr)
+                return 1 if result.failed else 0
+        except (OSError, ValueError, RuntimeError, ImportError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        except Exception as exc:
+            print(f"Error: {format_tts_error(exc)}", file=sys.stderr)
+            return 1
+        return 0
 
     if args.command == "audio":
         result = extract_audio(config, args.lang, args.outdir, args.media_dir, args.copy_only_new, args.concat)

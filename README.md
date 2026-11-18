@@ -1,8 +1,8 @@
 # Saiki
 
 **Saiki** (`採記`) is a small toolkit for Anki-based language learning workflows:
-listening playlists, word mining, YouTube transcript mining, TTS sentence
-imports, and known/new word comparison.
+listening playlists, word mining, YouTube transcript mining, local video
+flashcards, TTS sentence imports, and known/new word comparison.
 
 The name is a coined Japanese compound from `採` as in gathering/collecting and
 `記` as in remembering or recording. Pronunciation: `saiki`, roughly
@@ -16,8 +16,12 @@ saiki --help
 
 - Python 3.12+
 - [Anki](https://apps.ankiweb.net/) with [AnkiConnect](https://github.com/amikey/anki-connect)
-- `ffmpeg`
-- spaCy models for word mining (install after Saiki, as shown below)
+  for reading decks and importing cards directly. Local video preparation,
+  review, and TSV export do not need Anki running.
+- `ffmpeg` for audio extraction and TTS conversion; `ffprobe` for video track
+  inspection and extracted audio validation. Optional `ffplay` for clip playback.
+- spaCy models for word mining (install after Saiki, as shown below).
+  Local video cards do not require these models or a TTS backend.
 
 ## Installation
 
@@ -97,8 +101,8 @@ spacy download ja_core_news_lg
 ```
 
 These install into Saiki's pipx environment. Model downloads are not required for
-`saiki import`. If you previously activated a virtual environment, deactivate it
-or open a fresh terminal before using this installation.
+`saiki import` or `saiki video`. If you previously activated a virtual
+environment, deactivate it or open a fresh terminal before using this installation.
 
 ### Updating
 
@@ -134,7 +138,7 @@ pipx install --force --include-deps --editable ".[tts]"
 
 Keep `".[tts]"` in subsequent reinstall commands to retain these extras. Omit
 `--editable` for an independent installation. If using a manually activated
-virtual environment instead, run `pip install ".[tts]"` inside it.
+virtual environment instead, run `pip install -e ".[tts]"` inside it.
 
 For espeak-ng, install the system package:
 
@@ -162,7 +166,7 @@ Backend notes:
   `kokoro-v1.0.onnx` and `voices-v1.0.bin`, plus any language-specific G2P
   setup required by your Kokoro release.
 
-Example model downloads for the README smoke tests:
+Example model downloads for the TTS commands below:
 
 ```shell
 mkdir -p ~/.local/share/saiki/models
@@ -300,6 +304,7 @@ the selected field are kept. Use `--field-section first` when your card format
 stores target-language text before a translation or note in the same field.
 
 The file-based pipeline:
+
 - Parses Anki `#` header lines (`#separator:tab`, `#html:true`, `#tags column:N`)
 - Uses Python's `csv` module for robust TSV parsing
 - Removes `[sound:...mp3]` markers, HTML tags, URLs, and email addresses from
@@ -309,6 +314,7 @@ The file-based pipeline:
 - Tracks original spaCy lemmas for debugging
 
 Output files produced:
+
 - `words_<lang>_content.txt` — cleaned vocabulary
 - `words_<lang>_debug.tsv` — per-entry debug info (only with `--debug`)
 
@@ -328,7 +334,7 @@ saiki compare --deck-words words_es_content.txt --target-words target_es_top_100
 saiki compare --deck-words words_es_content.txt --target-words target_es_top_1000.txt --min-frequency 3
 ```
 
-Normalises case and optionally strips accents for matching, so `cómo` and
+Normalises case and strips Spanish accents for matching, so `cómo` and
 `como` are treated as the same word. Use `--min-frequency` to ignore accidental
 low-frequency words in the deck.
 
@@ -364,6 +370,139 @@ Sentence exports contain:
 ```text
 sentence    timestamp    video_url    vocab_guess
 ```
+
+### Local Video Cards
+
+Make sentence cards with original audio from a local video and embedded text
+subtitles or a sidecar SRT, ASS, or VTT file. Refresh your installation using the
+[updating instructions](#updating) to install the `pysubs2` dependency into the
+same environment as your `saiki` command. `ffmpeg` and `ffprobe` are required
+for extraction and audio validation; `ffplay` is optional for review playback.
+
+#### Prepare and Select Tracks
+
+```shell
+saiki video prepare episode.mkv --subs episode.srt --out episode-review.tsv
+saiki video review episode-review.tsv
+saiki video import jp episode-review.tsv --out episode-cards --dry-run
+saiki video import jp episode-review.tsv --out episode-cards
+```
+
+For a video containing multiple subtitle or audio tracks, list them first:
+
+```shell
+saiki video tracks episode.mkv
+saiki video prepare episode.mkv --subtitle-stream 1 --out episode-review.tsv
+```
+
+The listing shows codec, language, title, default/forced flags, and indexes.
+`--subtitle-stream 1` selects the second subtitle track, while `--audio-stream 1`
+on review/export/import selects the second audio track. Use the index next to
+the track type, not the parenthesized file stream index. Choose a full dialogue
+track rather than one containing only signs or forced subtitles. You must
+choose either `--subs` or `--subtitle-stream` when preparing a review.
+
+Use the same audio track for review and import, for example:
+
+```shell
+saiki video review episode-review.tsv --audio-stream 1
+saiki video import jp episode-review.tsv --out episode-cards --audio-stream 1
+```
+
+Track selection is passed per command; omitting it selects the first audio
+track. Extracted clips are checked for decoded audio frames before export or
+import. Empty or unplayable clips fail and remain eligible for an import retry.
+
+To save subtitles separately instead, without making any cards:
+
+```shell
+saiki video subtitles episode.mkv --subtitle-stream 1 --out episode.ass
+```
+
+Subtitle extraction supports `.srt`, `.ass`, and `.vtt` output and refuses to
+overwrite existing files. Choose `.ass` to retain ASS styling and positioning;
+conversion to SRT simplifies formatting. Preparation extracts internally to a
+temporary file, so you do not need to save the subtitles yourself.
+
+#### Review and Merge
+
+Review runs in a terminal and shows each subtitle cue with its times, plus the
+next pending cue for context. Nothing is selected initially.
+
+| Key | Action |
+| --- | --- |
+| `k` | Keep this card. |
+| `s` | Skip this card. |
+| `p` | Play this segment with the selected audio track; requires `ffplay`. |
+| `m` | Merge this cue with the next one. |
+| `u` | Undo the last keep, skip, or merge in this session. |
+| `q` | Quit and retain saved progress. |
+
+Merge joins the text and spans both time ranges, including any gap between
+them. Repeat `m` to combine more cues, then play or keep the combined card.
+Only adjacent pending cues from the same video can be merged. Merges save
+immediately and remain combined when you resume.
+
+Undo reverses the last keep/skip or merge in the current session; repeat it
+to go further back. Undoing a merge restores both original cues. Merge undo
+history lasts only for the current review session. After resuming, undo can
+still reopen previous keep/skip choices. It also works at review completion and
+never changes imported cards. At the completion prompt, press Enter to finish.
+Choices are saved after each card. Running review again resumes at pending cards.
+You can also edit the TSV's `status` (`pending`, `keep`, `skip`), `sentence`,
+`start`, and `end` columns in a spreadsheet. Times are seconds. Preserve the
+column headers and save as UTF-8 TSV.
+
+Preparation accepts `--offset 0.5` to shift cues later by half a second and
+`--padding 0.15` for extra audio on each side (the default). Review files are
+never overwritten by prepare. Each subtitle cue is one candidate; multiline
+cues are combined, but consecutive cues are not automatically merged.
+
+#### Import Selected Cards
+
+Only `keep` cards are extracted or imported. Add `--screenshots` to attach a
+frame from the clip midpoint, or `--audio-stream 1` to choose the second audio
+track. Import uses the language's first configured deck, the configured note
+model, and front/back field mappings. It attaches original audio to the front,
+escaped subtitle text and optional image to the back, and the `video` tag.
+The destination deck and note type must already exist in Anki. Keep Anki open
+with AnkiConnect enabled for direct import. A video `--dry-run` lists the
+selected text, timings, and tags without extracting media or contacting Anki;
+it does not verify the media, destination deck, or note type.
+
+Add comma-separated source tags with `--tags`, for example:
+
+```shell
+saiki video import jp episode-review.tsv --out episode-cards \
+  --tags "source::Example_Show::S01E02,listening"
+```
+
+The `video` tag is always included. Use underscores rather than spaces in tags;
+`::` can organize sources into Anki tag hierarchies. `--dry-run` also shows the
+tags that will be applied. These tags apply to newly imported cards; cards
+already marked `imported` are skipped.
+
+Successful cards become `imported` in the review file; failures remain `keep`
+for retry. A crash between Anki accepting a card and saving its status may still
+require checking for a duplicate before retrying.
+
+#### Export for Manual Import
+
+To create files for manual Anki import instead:
+
+```shell
+saiki video export episode-review.tsv --out episode-cards --screenshots
+```
+
+Copy the files from `episode-cards/media/` into Anki's `collection.media`, then
+import `episode-cards/cards.tsv` with its two columns mapped to front and back.
+HTML is enabled by the export header. Export does not mark cards as `imported`
+or include source tags; set tags in Anki's import dialog. Repeating export
+replaces `cards.tsv` and re-extracts media for cards currently marked `keep`.
+
+The review TSV retains the source video path and cue times. Keep the video at
+that path until extraction is finished. Image-based subtitles such as PGS and
+VobSub need OCR to produce a text subtitle file before use with `--subs`.
 
 ### Import
 
@@ -441,8 +580,10 @@ second file.
 ## Card Assumptions
 
 The default configuration assumes Basic notes with audio on `Front` and the
-target-language sentence on `Back`. Word mining reads only the first visible
-line by default; use `--full-field` to process the whole field.
+target-language sentence on `Back`. AnkiConnect word mining reads only the
+first visible line by default; use `--full-field` to process the whole field.
+TSV word mining processes the selected column with `--field-section all` by
+default; use `--field-section first` to keep just its first section.
 
 ![anki_basic_card_jp](./figures/anki_basic_card_jp.png)
 
@@ -456,13 +597,13 @@ line by default; use `--full-field` to process the whole field.
   fixed `sentence` column.
 - Add richer transcript filtering, such as minimum/maximum sentence length,
   duplicate removal, and punctuation cleanup.
-- Add optional audio slicing from videos when timestamp data is available.
+- Add OCR support for image-based video subtitles such as PGS and VobSub.
 - Improve known/new word matching with better lemmatization for transcript
   vocabulary.
 - Add more language profiles beyond Japanese and Spanish.
 - Build a GUI for common workflows like transcript review, sentence selection,
   import previews, and configuration editing.
-- Add integration tests with mocked AnkiConnect responses.
+- Broaden integration coverage for Anki note types and media imports.
 - Add shell completion.
 
 ## Tests

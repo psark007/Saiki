@@ -17,6 +17,7 @@ dependencies = [
     "edge-tts",
     "pyyaml",
     "genanki",
+    "pysubs2",
 ]
 
 [project.optional-dependencies]

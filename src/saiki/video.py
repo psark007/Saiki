@@ -318,6 +318,7 @@ def import_cards(config: Config, lang: str, review: str, output: str,
                         options={"allowDuplicate": False}, tags=tags,
                         audio=[dict(path=str(media["audio"]), filename=media["audio"].name, fields=[front])])
             if media["image"]:
+                note["fields"][back] += "<br>"
                 note["picture"] = [dict(path=str(media["image"]), filename=media["image"].name, fields=[back])]
             note_id = request("addNote", url=config.anki_connect_url, note=note)
             if note_id is None:

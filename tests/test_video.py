@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from saiki.config import Config, DEFAULT_CONFIG
+from saiki.text import extract_first_visible_line
 from saiki.video import (export_cards, extract_subtitles, import_cards, list_tracks,
                          prepare_review, read_review, review_cards, write_review)
 
@@ -218,9 +219,38 @@ class VideoTests(unittest.TestCase):
         self.assertEqual((result.added, result.failed), (1, 1))
         self.assertEqual([r["status"] for r in read_review(self.review)], ["imported", "keep"])
         note = request.call_args_list[0].kwargs["note"]
-        self.assertEqual(note["fields"]["Back"], "A &lt; B &amp; C")
+        self.assertEqual(note["fields"]["Back"], "A &lt; B &amp; C<br>")
         self.assertEqual(note["tags"], ["video"])
         self.assertIn("picture", note)
+
+    def test_import_and_export_back_layout(self):
+        config = Config({**DEFAULT_CONFIG, "fields": {"front": "Listening", "back": "Sentence"}})
+        row = {**self.rows[0], "status": "keep", "sentence": "日本語の文章。 A < B & C"}
+        escaped = "日本語の文章。 A &lt; B &amp; C"
+        output = self.root / "export"
+        for screenshot in (False, True):
+            with self.subTest(screenshot=screenshot):
+                write_review(self.review, [row])
+                media = {"audio": self.root / "clip.mp3", "image": self.root / "frame.jpg" if screenshot else None}
+                request = Mock(return_value=123)
+                with patch("saiki.video.require_command"), patch("saiki.video.extract_card", return_value=media):
+                    export_cards(self.review, str(output), screenshot=screenshot)
+                    result = import_cards(config, "jp", self.review, str(output),
+                                          screenshot=screenshot, request=request)
+                self.assertEqual(result.added, 1)
+                note = request.call_args.kwargs["note"]
+                self.assertEqual(note["fields"], {"Listening": "", "Sentence": escaped + ("<br>" if screenshot else "")})
+                self.assertEqual(note["audio"], [{"path": str(media["audio"]), "filename": "clip.mp3", "fields": ["Listening"]}])
+                if screenshot:
+                    self.assertEqual(note["picture"], [{"path": str(media["image"]), "filename": "frame.jpg", "fields": ["Sentence"]}])
+                else:
+                    self.assertNotIn("picture", note)
+                with (output / "cards.tsv").open(encoding="utf-8", newline="") as fh:
+                    next(fh)
+                    next(fh)
+                    _, back = next(csv.reader(fh, delimiter="\t"))
+                self.assertEqual(back, note["fields"]["Sentence"] + ('<img src="frame.jpg">' if screenshot else ""))
+                self.assertEqual(extract_first_visible_line(back), row["sentence"])
 
     def test_dry_run_does_not_touch_media_or_anki(self):
         write_review(self.review, [{**self.rows[0], "status": "keep"}])

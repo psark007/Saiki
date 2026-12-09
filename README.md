@@ -374,10 +374,10 @@ sentence    timestamp    video_url    vocab_guess
 ### Local Video Cards
 
 Make sentence cards with original audio from a local video and embedded text
-subtitles or a sidecar SRT, ASS, or VTT file. Refresh your installation using the
-[updating instructions](#updating) to install the `pysubs2` dependency into the
-same environment as your `saiki` command. `ffmpeg` and `ffprobe` are required
-for extraction and audio validation; `ffplay` is optional for review playback.
+subtitles or a sidecar SRT, ASS, or VTT file. Make sure the `pysubs2` dependency
+is installed in the same environment as your `saiki` command.
+`ffmpeg` and `ffprobe` are required for extraction and audio validation;
+`ffplay` is optional for review playback.
 
 #### Prepare and Select Tracks
 

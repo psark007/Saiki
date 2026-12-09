@@ -13,10 +13,10 @@ def extract_first_visible_line(text: str) -> str:
     This is useful for card fields where the first line is the sentence and
     subsequent lines may contain notes, hints, or generated markup.
     """
-    text = unescape(text or "")
+    text = text or ""
     text = re.sub(r"</?(br|div|p)[^>]*>", "\n", text, flags=re.IGNORECASE)
     text = re.sub(r"<[^>]+>", "", text)
-    text = text.strip()
+    text = unescape(text).strip()
     return text.splitlines()[0] if text else ""
 
 
